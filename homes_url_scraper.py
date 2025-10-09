@@ -11,18 +11,27 @@ from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
 
-CATEGORIES = [
-    "https://www.homes.com/california/condos-for-sale/",
-    "https://www.homes.com/new-york-ny/condos-for-sale/",
-    "https://www.homes.com/texas/condos-for-sale/",
-    "https://www.homes.com/florida/condos-for-sale/",
-    "https://www.homes.com/illinois/condos-for-sale/",
-    "https://www.homes.com/washington/condos-for-sale/",
-    "https://www.homes.com/arizona/condos-for-sale/",
-    "https://www.homes.com/massachusetts/condos-for-sale/",
-    "https://www.homes.com/georgia/condos-for-sale/",
-    "https://www.homes.com/colorado/condos-for-sale/"
+# Configuration: States and property types to scrape
+STATES = [
+    "california", "new-york-ny", "texas", "florida", "illinois",
+    "washington", "arizona", "massachusetts", "georgia", "colorado",
+    "pennsylvania", "north-carolina", "ohio", "michigan", "virginia",
+    "nevada", "oregon", "tennessee", "minnesota", "wisconsin"
 ]
+
+PROPERTY_TYPES = ["condos-for-sale", "homes-for-sale"]
+
+MAX_PAGES_PER_CATEGORY = 20  
+
+def generate_categories():
+    """Generate all category URLs from states and property types"""
+    categories = []
+    for state in STATES:
+        for prop_type in PROPERTY_TYPES:
+            categories.append(f"https://www.homes.com/{state}/{prop_type}/")
+    return categories
+
+CATEGORIES = generate_categories()
 
 OUTPUT_CSV = "homes_property_urls.csv"
 
@@ -30,7 +39,7 @@ def scrape_category(driver, category_url):
     urls = []
     page_number = 1
 
-    while page_number <= 10:  
+    while page_number <= MAX_PAGES_PER_CATEGORY:
         if page_number == 1:
             paged_url = category_url.rstrip('/')
         else:
@@ -41,7 +50,7 @@ def scrape_category(driver, category_url):
         try:
             driver.get(paged_url)
 
-            
+          
             time.sleep(random.uniform(3, 5))
 
             
@@ -50,16 +59,16 @@ def scrape_category(driver, category_url):
             driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
             time.sleep(2)
 
-            # Check if blocked
+           
             page_source = driver.page_source.lower()
             if 'captcha' in page_source or 'access denied' in page_source:
                 print("   ⚠️ Captcha/block detected - stopping")
                 break
 
-            # Take screenshot for debugging
+            
             if page_number == 1:
                 driver.save_screenshot(f"debug_{category_url.split('/')[-3]}_page{page_number}.png")
-                print(f"    Screenshot saved")
+                print(f"   📸 Screenshot saved")
 
             
             links = driver.find_elements(By.TAG_NAME, "a")
@@ -73,7 +82,7 @@ def scrape_category(driver, category_url):
                 except:
                     continue
 
-           
+            
             page_urls = list(set(page_urls))
 
             print(f"   Found {len(page_urls)} property URLs")
@@ -83,7 +92,7 @@ def scrape_category(driver, category_url):
                 print(f"   Sample: {page_urls[0]}")
             else:
                 print("   ⚠️ No property URLs found")
-                # Sample links for check
+               
                 sample_links = []
                 for link in links[:10]:
                     try:
@@ -101,7 +110,6 @@ def scrape_category(driver, category_url):
 
             page_number += 1
 
-            
             delay = random.uniform(3, 6)
             print(f"   Waiting {delay:.1f}s...")
             time.sleep(delay)
@@ -114,6 +122,9 @@ def scrape_category(driver, category_url):
 
 def main():
     print(" Starting undetected Chrome scraper...")
+    print("=" * 80)
+    print(f" Target: {len(CATEGORIES)} categories × {MAX_PAGES_PER_CATEGORY} pages = ~{len(CATEGORIES) * MAX_PAGES_PER_CATEGORY * 30} URLs expected")
+    print(f"  Estimated time: {(len(CATEGORIES) * MAX_PAGES_PER_CATEGORY * 4) / 60:.0f} minutes")
     print("=" * 80)
 
     print("\n Launching Chrome...")
@@ -146,13 +157,13 @@ def main():
             service = Service(ChromeDriverManager().install())
             driver = webdriver.Chrome(service=service, options=chrome_options)
 
-            #
+            
             driver.execute_cdp_cmd('Network.setUserAgentOverride', {
                 "userAgent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
             })
             driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
-            print("Success with Method 2")
+            print(" Success with Method 2")
         except Exception as e2:
             print(f" Method 2 failed: {e2}")
             print("\n SOLUTION:")
@@ -189,12 +200,12 @@ def main():
         print(f" Saved to: {OUTPUT_CSV}")
         print(f"{'='*80}")
 
-       
-        print(f"\n BREAKDOWN BY STATE:")
-        for category in CATEGORIES:
-            state = category.split('/')[3]
-            count = sum(1 for url in all_urls if state in url or category.split('/')[3] in url)
-            print(f"  {state}: ~{count} URLs")
+        
+        print(f"\n STATISTICS:")
+        print(f"  Total Categories Scraped: {len(CATEGORIES)}")
+        print(f"  Pages per Category: {MAX_PAGES_PER_CATEGORY}")
+        print(f"  Total Unique URLs: {len(all_urls)}")
+        print(f"  Avg URLs per Category: {len(all_urls) / len(CATEGORIES):.1f}")
 
         if all_urls:
             print("\nFirst 10 URLs:")
@@ -211,4 +222,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
