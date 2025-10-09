@@ -30,7 +30,7 @@ def scrape_category(driver, category_url):
     urls = []
     page_number = 1
 
-    while page_number <= 10:  # Scraping up to 10 pages per category
+    while page_number <= 10:  
         if page_number == 1:
             paged_url = category_url.rstrip('/')
         else:
@@ -44,7 +44,7 @@ def scrape_category(driver, category_url):
             
             time.sleep(random.uniform(3, 5))
 
-            # Scroll to trigger lazy loading
+            
             driver.execute_script("window.scrollTo(0, document.body.scrollHeight/2);")
             time.sleep(1)
             driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
@@ -61,7 +61,7 @@ def scrape_category(driver, category_url):
                 driver.save_screenshot(f"debug_{category_url.split('/')[-3]}_page{page_number}.png")
                 print(f"    Screenshot saved")
 
-            # Finding all links
+            
             links = driver.find_elements(By.TAG_NAME, "a")
             page_urls = []
 
@@ -73,7 +73,7 @@ def scrape_category(driver, category_url):
                 except:
                     continue
 
-            # Remove duplicates
+           
             page_urls = list(set(page_urls))
 
             print(f"   Found {len(page_urls)} property URLs")
@@ -101,7 +101,7 @@ def scrape_category(driver, category_url):
 
             page_number += 1
 
-            # Random delay
+            
             delay = random.uniform(3, 6)
             print(f"   Waiting {delay:.1f}s...")
             time.sleep(delay)
@@ -146,7 +146,7 @@ def main():
             service = Service(ChromeDriverManager().install())
             driver = webdriver.Chrome(service=service, options=chrome_options)
 
-            # Add stealth
+            #
             driver.execute_cdp_cmd('Network.setUserAgentOverride', {
                 "userAgent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
             })
@@ -177,10 +177,10 @@ def main():
 
             print(f"\n Total from this category: {len(category_urls)}")
 
-        # Remove duplicates
+        
         all_urls = list(set(all_urls))
 
-        # Save to CSV
+       
         df = pd.DataFrame(all_urls, columns=["url"])
         df.to_csv(OUTPUT_CSV, index=False)
 
@@ -189,7 +189,7 @@ def main():
         print(f" Saved to: {OUTPUT_CSV}")
         print(f"{'='*80}")
 
-        # Show category breakdown
+       
         print(f"\n BREAKDOWN BY STATE:")
         for category in CATEGORIES:
             state = category.split('/')[3]
