@@ -7,15 +7,21 @@ from selenium.webdriver.support import expected_conditions as EC
 import pandas as pd
 import time
 import random
-
-"""
-FIRST INSTALL: pip install undetected-chromedriver
-FIX: If Chrome version issues, run: pip install --upgrade undetected-chromedriver
-"""
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
 
 CATEGORIES = [
     "https://www.homes.com/california/condos-for-sale/",
-    "https://www.homes.com/new-york-ny/condos-for-sale/"
+    "https://www.homes.com/new-york-ny/condos-for-sale/",
+    "https://www.homes.com/texas/condos-for-sale/",
+    "https://www.homes.com/florida/condos-for-sale/",
+    "https://www.homes.com/illinois/condos-for-sale/",
+    "https://www.homes.com/washington/condos-for-sale/",
+    "https://www.homes.com/arizona/condos-for-sale/",
+    "https://www.homes.com/massachusetts/condos-for-sale/",
+    "https://www.homes.com/georgia/condos-for-sale/",
+    "https://www.homes.com/colorado/condos-for-sale/"
 ]
 
 OUTPUT_CSV = "homes_property_urls.csv"
@@ -24,7 +30,7 @@ def scrape_category(driver, category_url):
     urls = []
     page_number = 1
 
-    while page_number <= 5:  # Scrape up to 5 pages
+    while page_number <= 10:  # Scraping up to 10 pages per category
         if page_number == 1:
             paged_url = category_url.rstrip('/')
         else:
@@ -35,7 +41,7 @@ def scrape_category(driver, category_url):
         try:
             driver.get(paged_url)
 
-            # Wait for page to load
+            
             time.sleep(random.uniform(3, 5))
 
             # Scroll to trigger lazy loading
@@ -53,9 +59,9 @@ def scrape_category(driver, category_url):
             # Take screenshot for debugging
             if page_number == 1:
                 driver.save_screenshot(f"debug_{category_url.split('/')[-3]}_page{page_number}.png")
-                print(f"   📸 Screenshot saved")
+                print(f"    Screenshot saved")
 
-            # Find all links
+            # Finding all links
             links = driver.find_elements(By.TAG_NAME, "a")
             page_urls = []
 
@@ -77,7 +83,7 @@ def scrape_category(driver, category_url):
                 print(f"   Sample: {page_urls[0]}")
             else:
                 print("   ⚠️ No property URLs found")
-                # Diagnostic: show some links
+                # Sample links for check
                 sample_links = []
                 for link in links[:10]:
                     try:
@@ -110,32 +116,50 @@ def main():
     print(" Starting undetected Chrome scraper...")
     print("=" * 80)
 
-    # Setup undetected Chrome
-    options = uc.ChromeOptions()
-    # options.add_argument('--headless')  # Uncomment to run headless once working
-    options.add_argument('--disable-blink-features=AutomationControlled')
-    options.add_argument('--start-maximized')
-
     print("\n Launching Chrome...")
 
-    # FIX: Create fresh options for each attempt
+    # FIX: Try multiple approaches
+    driver = None
+
+    # Method 1: Try with driver_executable_path (offline mode)
     try:
-        driver = uc.Chrome(options=options, use_subprocess=True, version_main=140)
+        print("Trying Method 1: Local driver with undetected-chromedriver...")
+        options = uc.ChromeOptions()
+        options.add_argument('--disable-blink-features=AutomationControlled')
+        options.add_argument('--start-maximized')
+        driver = uc.Chrome(options=options, driver_executable_path=None, use_subprocess=False)
+        print(" Success with Method 1")
     except Exception as e:
-        print(f" Failed with version_main=140: {e}")
-        print("Trying with auto-detection...")
+        print(f" Method 1 failed: {e}")
+
+        # Method 2: Try webdriver-manager
         try:
-            # Create NEW ChromeOptions to avoid reuse error
-            options2 = uc.ChromeOptions()
-            options2.add_argument('--disable-blink-features=AutomationControlled')
-            options2.add_argument('--start-maximized')
-            driver = uc.Chrome(options=options2, use_subprocess=True)
+            print("\nTrying Method 2: webdriver-manager...")
+            from webdriver_manager.chrome import ChromeDriverManager
+
+            chrome_options = Options()
+            chrome_options.add_argument('--disable-blink-features=AutomationControlled')
+            chrome_options.add_argument('--start-maximized')
+            chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+            chrome_options.add_experimental_option('useAutomationExtension', False)
+
+            service = Service(ChromeDriverManager().install())
+            driver = webdriver.Chrome(service=service, options=chrome_options)
+
+            # Add stealth
+            driver.execute_cdp_cmd('Network.setUserAgentOverride', {
+                "userAgent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+            })
+            driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+
+            print("Success with Method 2")
         except Exception as e2:
-            print(f" Still failing: {e2}")
+            print(f" Method 2 failed: {e2}")
             print("\n SOLUTION:")
-            print("1. Update Chrome to version 141: chrome://settings/help")
-            print("2. OR upgrade undetected-chromedriver: pip install --upgrade undetected-chromedriver")
-            print("3. OR use Selenium with stealth plugin instead")
+            print("1. Check internet connection")
+            print("2. Run: pip install webdriver-manager")
+            print("3. OR manually download ChromeDriver 140 from:")
+            print("   https://googlechromelabs.github.io/chrome-for-testing/")
             return
 
     driver.set_page_load_timeout(60)
@@ -164,6 +188,13 @@ def main():
         print(f" COMPLETE: {len(df)} unique URLs")
         print(f" Saved to: {OUTPUT_CSV}")
         print(f"{'='*80}")
+
+        # Show category breakdown
+        print(f"\n BREAKDOWN BY STATE:")
+        for category in CATEGORIES:
+            state = category.split('/')[3]
+            count = sum(1 for url in all_urls if state in url or category.split('/')[3] in url)
+            print(f"  {state}: ~{count} URLs")
 
         if all_urls:
             print("\nFirst 10 URLs:")
