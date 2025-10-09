@@ -30,7 +30,7 @@ def scrape_category(driver, category_url):
         else:
             paged_url = f"{category_url.rstrip('/')}?page={page_number}"
 
-        print(f"\n🔍 Page {page_number}: {paged_url}")
+        print(f"\n Page {page_number}: {paged_url}")
 
         try:
             driver.get(paged_url)
@@ -90,7 +90,7 @@ def scrape_category(driver, category_url):
                 if sample_links:
                     print(f"   Sample links found: {sample_links[:3]}")
                 else:
-                    print("   ❌ No links at all - page may not have loaded")
+                    print("    No links at all - page may not have loaded")
                     break
 
             page_number += 1
@@ -101,13 +101,13 @@ def scrape_category(driver, category_url):
             time.sleep(delay)
 
         except Exception as e:
-            print(f"   ❌ Error: {e}")
+            print(f"    Error: {e}")
             break
 
     return list(set(urls))
 
 def main():
-    print("🚀 Starting undetected Chrome scraper...")
+    print(" Starting undetected Chrome scraper...")
     print("=" * 80)
 
     # Setup undetected Chrome
@@ -116,13 +116,13 @@ def main():
     options.add_argument('--disable-blink-features=AutomationControlled')
     options.add_argument('--start-maximized')
 
-    print("\n🌐 Launching Chrome...")
+    print("\n Launching Chrome...")
 
     # FIX: Create fresh options for each attempt
     try:
         driver = uc.Chrome(options=options, use_subprocess=True, version_main=140)
     except Exception as e:
-        print(f"❌ Failed with version_main=140: {e}")
+        print(f" Failed with version_main=140: {e}")
         print("Trying with auto-detection...")
         try:
             # Create NEW ChromeOptions to avoid reuse error
@@ -131,8 +131,8 @@ def main():
             options2.add_argument('--start-maximized')
             driver = uc.Chrome(options=options2, use_subprocess=True)
         except Exception as e2:
-            print(f"❌ Still failing: {e2}")
-            print("\n💡 SOLUTION:")
+            print(f" Still failing: {e2}")
+            print("\n SOLUTION:")
             print("1. Update Chrome to version 141: chrome://settings/help")
             print("2. OR upgrade undetected-chromedriver: pip install --upgrade undetected-chromedriver")
             print("3. OR use Selenium with stealth plugin instead")
@@ -151,7 +151,7 @@ def main():
             category_urls = scrape_category(driver, category)
             all_urls.extend(category_urls)
 
-            print(f"\n✅ Total from this category: {len(category_urls)}")
+            print(f"\n Total from this category: {len(category_urls)}")
 
         # Remove duplicates
         all_urls = list(set(all_urls))
@@ -161,8 +161,8 @@ def main():
         df.to_csv(OUTPUT_CSV, index=False)
 
         print(f"\n{'='*80}")
-        print(f"✅ COMPLETE: {len(df)} unique URLs")
-        print(f"📄 Saved to: {OUTPUT_CSV}")
+        print(f" COMPLETE: {len(df)} unique URLs")
+        print(f" Saved to: {OUTPUT_CSV}")
         print(f"{'='*80}")
 
         if all_urls:
@@ -175,7 +175,7 @@ def main():
             print("The site may still be blocking access.")
 
     finally:
-        print("\n🔒 Closing browser...")
+        print("\n Closing browser...")
         driver.quit()
 
 if __name__ == "__main__":
