@@ -1,116 +1,178 @@
-#!/usr/bin/env python3
-"""
-Optimized Real Estate Web Scraper for Homes.com
-- Uses Selenium with anti-detection measures
-- 10-15 second delays between requests
-- User-Agent rotation
-- Optimized browser settings
-- Targets: California & New York, Condos & Homes
-- Expected runtime: 8-12 hours
-"""
+# homes_url_scraper.py
+# Enhanced scraper for Homes.com with Proxy Rotation + Playwright + ScraperAPI fallback
 
-import sqlite3
+import os
+import re
 import csv
+import sys
 import time
+import json
+import math
 import random
 import logging
-import traceback
-import sys
+import sqlite3
+import asyncio
+from typing import Dict, List, Optional, Tuple
 from datetime import datetime
-from typing import List, Dict, Optional, Set
-from urllib.parse import urlparse, urljoin
-import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin, urlparse
 
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.chrome.options import Options
-from selenium.common.exceptions import (
-    TimeoutException,
-    NoSuchElementException,
-    WebDriverException
-)
+import requests
+from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from dotenv import load_dotenv
 
-import pandas as pd
+# ----------------------------
+# Logging (Windows-safe ASCII)
+# ----------------------------
+logger = logging.getLogger("homes_scraper")
+logger.setLevel(logging.INFO)
+logger.handlers.clear()
 
-# Configuration - OPTIMIZED SCOPE
-STATES = [
-    "california",
-    "new-york-ny"
-]
+log_formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 
-PROPERTY_TYPES = [
-    "condos-for-sale",
-    "homes-for-sale"
-]
+# File handler (UTF-8)
+file_handler = logging.FileHandler("scraper.log", encoding="utf-8")
+file_handler.setFormatter(log_formatter)
+logger.addHandler(file_handler)
 
-# User-Agent Pool
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36 Edg/119.0.0.0"
-]
+# Console handler (avoid non-ASCII to prevent cp1252 errors)
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setFormatter(log_formatter)
+logger.addHandler(console_handler)
 
-OUTPUT_CSV = "homes_property_data.csv"
-OUTPUT_DB = "homes_property_data.db"
+# ----------------------------
+# Constants / Config
+# ----------------------------
+BASE_DOMAIN = "https://www.homes.com"
+SCRAPERAPI_BASE = "https://api.scraperapi.com"
+PROPERTY_URL_RE = re.compile(r"^https?://www\.homes\.com/property/.+/.+/?$", re.IGNORECASE)
 
-MAX_PAGES_PER_CATEGORY = None  # None = scrape all pages
-PAGE_LOAD_TIMEOUT = 45
-DELAY_MIN = 10  # 10-15 second delays
-DELAY_MAX = 15
-USE_HEADLESS = True
-SAVE_INTERVAL = 20
-MAX_CONCURRENT_REQUESTS = 3  # Limit concurrency to avoid bans
+# States and only condos
+TARGET_STATES = ["california", "new-york-ny"]
+PROPERTY_TYPES = ["condos-for-sale"]
 
-def setup_logging():
-    """Configure logging"""
-    if sys.platform == 'win32':
+# Year filtering
+YEAR_MIN = 2000
+YEAR_MAX = 2025
+
+# Pagination
+MAX_PAGES = 200
+
+# Request pacing
+REQUEST_DELAY_RANGE = (1.5, 4.0)
+CONNECT_TIMEOUT = 12
+READ_TIMEOUT = 60
+TOTAL_RETRIES_PER_PHASE = 3
+
+# Data paths
+UA_FILE = os.path.join("data", "user_agents.txt")
+PROXY_FILE = os.path.join("data", "proxies.txt")
+FAILED_URLS_CSV = "failed_urls.csv"
+DB_PATH = "homes_data.db"
+CSV_EXPORT = "homes_data.csv"
+
+# ----------------------------
+# Utilities
+# ----------------------------
+def jitter_sleep(a: float, b: float):
+    time.sleep(random.uniform(a, b))
+
+def clean_text(s: Optional[str]) -> str:
+    if not s:
+        return ""
+    return re.sub(r"\s+", " ", s).strip()
+
+def to_int(text: str) -> Optional[int]:
+    if not text:
+        return None
+    m = re.search(r"\d{1,4}", text.replace(",", ""))
+    return int(m.group()) if m else None
+
+def is_property_url(url: str) -> bool:
+    return bool(PROPERTY_URL_RE.match(url))
+
+def year_in_range(year_str: str) -> bool:
+    try:
+        y = int(year_str)
+        return YEAR_MIN <= y <= YEAR_MAX
+    except Exception:
+        return False
+
+def unique(seq):
+    seen = set()
+    for x in seq:
+        if x not in seen:
+            seen.add(x)
+            yield x
+
+# ----------------------------
+# User Agent Rotation
+# ----------------------------
+class UserAgentRotator:
+    def __init__(self, path: str = UA_FILE):
+        self.user_agents: List[str] = []
+        self.load(path)
+
+    def load(self, path: str):
         try:
-            sys.stdout.reconfigure(encoding='utf-8')
-            sys.stderr.reconfigure(encoding='utf-8')
-        except:
-            pass
+            with open(path, "r", encoding="utf-8") as f:
+                self.user_agents = [ln.strip() for ln in f if ln.strip()]
+            if not self.user_agents:
+                raise FileNotFoundError("UA list empty")
+            logger.info(f"Loaded {len(self.user_agents)} user agents")
+        except Exception:
+            logger.warning("User agents file missing or empty, using fallback UAs")
+            self.user_agents = [
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0",
+            ]
 
-    log_format = '%(asctime)s - %(levelname)s - %(message)s'
+    def get(self) -> str:
+        return random.choice(self.user_agents)
 
-    file_handler = logging.FileHandler('scraper.log', encoding='utf-8')
-    file_handler.setFormatter(logging.Formatter(log_format))
+# ----------------------------
+# Proxy Rotation
+# ----------------------------
+class ProxyRotator:
+    def __init__(self, path: str = PROXY_FILE):
+        self.proxies: List[str] = []
+        self.load(path)
 
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(logging.Formatter(log_format))
+    def load(self, path: str):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                self.proxies = [ln.strip() for ln in f if ln.strip()]
+            if not self.proxies:
+                raise FileNotFoundError("Proxy list empty")
+            logger.info(f"Loaded {len(self.proxies)} proxies")
+        except Exception:
+            logger.warning("Proxy file missing or empty, using direct connection")
+            self.proxies = [""]  # Empty string means no proxy
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format=log_format,
-        handlers=[file_handler, console_handler]
-    )
-    return logging.getLogger(__name__)
+    def get(self) -> Optional[Dict]:
+        proxy_str = random.choice(self.proxies)
+        if not proxy_str:
+            return None
+        
+        if "://" in proxy_str:
+            return {"server": proxy_str}
+        else:
+            return {"server": f"http://{proxy_str}"}
 
-logger = setup_logging()
+# ----------------------------
+# Database Manager
+# ----------------------------
+class DatabaseManager:
+    def __init__(self, db_path: str = DB_PATH):
+        self.conn = sqlite3.connect(db_path)
+        self.cur = self.conn.cursor()
+        self.init()
 
-
-class PropertyDatabase:
-    """SQLite database manager"""
-
-    def __init__(self, db_path: str):
-        self.db_path = db_path
-        self.conn = None
-        self.cursor = None
-        self._connect()
-        self._create_schema()
-
-    def _connect(self):
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.cursor = self.conn.cursor()
-        logger.info(f"Connected to database: {self.db_path}")
-
-    def _create_schema(self):
-        self.cursor.execute('''
+    def init(self):
+        self.cur.execute(
+            """
             CREATE TABLE IF NOT EXISTS properties (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 property_url TEXT UNIQUE NOT NULL,
@@ -137,533 +199,770 @@ class PropertyDatabase:
                 nearby_schools TEXT,
                 nearby_attractions TEXT,
                 image_urls TEXT,
-                scraped_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(property_url)
+                scraped_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
-        ''')
-
-        self.cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_state ON properties(state)
-        ''')
-
-        self.cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_property_type ON properties(property_type)
-        ''')
-
+            """
+        )
         self.conn.commit()
-        logger.info("Database schema created/verified")
+        logger.info(f"Database initialized: {DB_PATH}")
 
-    def insert_property(self, property_data: Dict) -> bool:
+    def insert(self, d: Dict) -> bool:
         try:
-            columns = ', '.join(property_data.keys())
-            placeholders = ', '.join(['?' for _ in property_data])
-            values = tuple(property_data.values())
-
-            query = f'INSERT OR IGNORE INTO properties ({columns}) VALUES ({placeholders})'
-            self.cursor.execute(query, values)
+            self.cur.execute(
+                """
+                INSERT OR IGNORE INTO properties (
+                    property_url, property_type, state, city, address, zip_code,
+                    price, rent_per_month, bedrooms, bathrooms, square_feet,
+                    lot_size, year_built, property_description, realtor_name,
+                    realtor_company, realtor_phone, listing_date, hoa_fees,
+                    parking, heating_cooling, nearby_schools, nearby_attractions,
+                    image_urls
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    d.get("property_url"),
+                    d.get("property_type"),
+                    d.get("state"),
+                    d.get("city"),
+                    d.get("address"),
+                    d.get("zip_code"),
+                    d.get("price"),
+                    d.get("rent_per_month"),
+                    d.get("bedrooms"),
+                    d.get("bathrooms"),
+                    d.get("square_feet"),
+                    d.get("lot_size"),
+                    d.get("year_built"),
+                    d.get("property_description"),
+                    d.get("realtor_name"),
+                    d.get("realtor_company"),
+                    d.get("realtor_phone"),
+                    d.get("listing_date"),
+                    d.get("hoa_fees"),
+                    d.get("parking"),
+                    d.get("heating_cooling"),
+                    d.get("nearby_schools"),
+                    d.get("nearby_attractions"),
+                    d.get("image_urls"),
+                ),
+            )
             self.conn.commit()
-
-            return self.cursor.rowcount > 0
+            return self.cur.rowcount > 0
         except Exception as e:
-            logger.error(f"Database insert error: {e}")
+            logger.error(f"DB insert error: {e}")
             return False
 
-    def get_property_count(self) -> int:
-        self.cursor.execute('SELECT COUNT(*) FROM properties')
-        return self.cursor.fetchone()[0]
-
-    def get_stats(self) -> Dict:
-        stats = {}
-
-        self.cursor.execute('SELECT state, COUNT(*) FROM properties GROUP BY state')
-        stats['by_state'] = dict(self.cursor.fetchall())
-
-        self.cursor.execute('SELECT property_type, COUNT(*) FROM properties GROUP BY property_type')
-        stats['by_type'] = dict(self.cursor.fetchall())
-
-        stats['total'] = self.get_property_count()
-
-        return stats
+    def export_csv(self, path: str = CSV_EXPORT):
+        try:
+            cur = self.conn.cursor()
+            cur.execute("SELECT * FROM properties")
+            rows = cur.fetchall()
+            if not rows:
+                logger.warning("No data to export")
+                return
+            headers = [c[0] for c in cur.description]
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(headers)
+                w.writerows(rows)
+            logger.info(f"Exported {len(rows)} rows to {path}")
+        except Exception as e:
+            logger.error(f"CSV export error: {e}")
 
     def close(self):
-        if self.conn:
+        try:
             self.conn.close()
-            logger.info("Database connection closed")
+        except Exception:
+            pass
 
+# ----------------------------
+# Enhanced Scraper with Multiple Backends
+# ----------------------------
+class HomesComScraper:
+    def __init__(self):
+        load_dotenv()
+        self.api_key = os.getenv("SCRAPERAPI_KEY")
+        self.use_scraperapi = bool(self.api_key)
+        
+        self.ua = UserAgentRotator()
+        self.proxy_rotator = ProxyRotator()
+        self.db = DatabaseManager()
+        self.failed: List[Tuple[str, str]] = []
 
-class PropertyParser:
-    """HTML parser for property details"""
+        # Initialize requests session for ScraperAPI
+        self.session = requests.Session()
+        retry = Retry(
+            total=5,
+            connect=5,
+            read=5,
+            backoff_factor=1.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=50, pool_maxsize=50)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
 
-    @staticmethod
-    def extract_property_urls(driver) -> List[str]:
-        """Extract property URLs with multiple fallback strategies"""
-        urls = []
+        # Playwright components
+        self.playwright = None
+        self.browser = None
+        self.context = None
+
+    async def init_playwright(self):
+        """Initialize Playwright for proxy-based scraping"""
         try:
-            time.sleep(random.uniform(2, 4))
-
-            # Scroll to load dynamic content
-            try:
-                driver.execute_script("window.scrollTo(0, document.body.scrollHeight/3);")
-                time.sleep(1)
-                driver.execute_script("window.scrollTo(0, document.body.scrollHeight/2);")
-                time.sleep(1)
-                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                time.sleep(2)
-            except:
-                pass
-
-            selectors = [
-                'a[href*="/property/"]',
-                'a[href*="/listing/"]',
-                'a[data-testid*="property"]',
-                'a.property-card-link',
-                '.property-list a',
-                '.listing-card a',
-                'article a',
-                '.search-results a[href*="/"]',
-                '[data-testid="property-card"] a',
-                '.property-info a',
-                '.listing-item a'
-            ]
-
-            all_links = set()
-
-            for selector in selectors:
-                try:
-                    elements = driver.find_elements(By.CSS_SELECTOR, selector)
-                    for element in elements:
-                        try:
-                            href = element.get_attribute('href')
-                            if href and 'homes.com' in href:
-                                if any(pattern in href for pattern in ['/property/', '/listing/', '/home-details/']):
-                                    all_links.add(href)
-                        except:
-                            continue
-                except:
-                    continue
-
-            urls = list(all_links)
-
-            if not urls:
-                all_a_tags = driver.find_elements(By.TAG_NAME, "a")
-
-                for link in all_a_tags:
-                    try:
-                        href = link.get_attribute('href')
-                        if href and 'homes.com' in href:
-                            if any(pattern in href for pattern in [
-                                '/property/', '/listing/', '/home-details/',
-                                '/for-sale/', '/condo/', '-for-sale-'
-                            ]):
-                                urls.append(href)
-                    except:
-                        continue
-
-            urls = list(dict.fromkeys(urls))
-            logger.info(f"Extracted {len(urls)} unique property URLs")
-
-            return urls
-
-        except Exception as e:
-            logger.error(f"Error extracting URLs: {e}")
-            return []
-
-    @staticmethod
-    def extract_property_details(driver, url: str, state: str, prop_type: str) -> Optional[Dict]:
-        """Extract all property details from listing page using Selenium"""
-        try:
-            driver.get(url)
-            time.sleep(random.uniform(2, 4))
-
-            try:
-                WebDriverWait(driver, 8).until(
-                    EC.presence_of_element_located((By.TAG_NAME, "body"))
-                )
-            except:
-                pass
-
-            property_data = {
-                'property_url': url,
-                'property_type': prop_type,
-                'state': state,
-                'city': PropertyParser._safe_extract(driver, [
-                    '[data-testid="city"]', '.city', '[itemprop="addressLocality"]',
-                    '.address-city', 'span.city', '.property-city'
-                ]),
-                'address': PropertyParser._safe_extract(driver, [
-                    '[data-testid="address"]', '.address', 'h1.address',
-                    '[itemprop="streetAddress"]', '.property-address', 'h1',
-                    '.listing-address', '[data-testid="property-address"]'
-                ]),
-                'zip_code': PropertyParser._safe_extract(driver, [
-                    '[data-testid="zip"]', '.zip', '[itemprop="postalCode"]',
-                    '.postal-code', 'span.zip', '.zip-code'
-                ]),
-                'price': PropertyParser._safe_extract(driver, [
-                    '[data-testid="price"]', '.price', '[itemprop="price"]',
-                    'span.price', '.listing-price', '[data-label="Price"]',
-                    '.property-price', '[data-testid="listing-price"]'
-                ]),
-                'bedrooms': PropertyParser._safe_extract(driver, [
-                    '[data-testid="beds"]', '.beds', '[data-label="Beds"]',
-                    'span.beds', '.bed-count', '[aria-label*="bed"]',
-                    '[data-testid="bed-count"]'
-                ]),
-                'bathrooms': PropertyParser._safe_extract(driver, [
-                    '[data-testid="baths"]', '.baths', '[data-label="Baths"]',
-                    'span.baths', '.bath-count', '[aria-label*="bath"]',
-                    '[data-testid="bath-count"]'
-                ]),
-                'square_feet': PropertyParser._safe_extract(driver, [
-                    '[data-testid="sqft"]', '.sqft', '[data-label="Sq Ft"]',
-                    'span.square-feet', '.sqft-value', '[aria-label*="square"]',
-                    '[data-testid="square-feet"]', '.property-sqft'
-                ]),
-                'property_description': PropertyParser._safe_extract(driver, [
-                    '[data-testid="description"]', '.description',
-                    '[itemprop="description"]', 'div.description',
-                    '.property-description', '[data-testid="property-description"]'
-                ]),
-                'lot_size': PropertyParser._safe_extract(driver, [
-                    '[data-testid="lot-size"]', '.lot-size', '[data-label="Lot Size"]',
-                    '.lot-sqft', '[data-testid="lot-sqft"]'
-                ]),
-                'year_built': PropertyParser._safe_extract(driver, [
-                    '[data-testid="year-built"]', '.year-built', '[data-label="Year Built"]',
-                    '.built-year', '[data-testid="built-year"]'
-                ]),
-                'realtor_name': PropertyParser._safe_extract(driver, [
-                    '[data-testid="agent-name"]', '.agent-name', '[itemprop="name"]',
-                    '.realtor-name', '.agent-info', '[data-testid="listing-agent"]'
-                ]),
-                'realtor_company': PropertyParser._safe_extract(driver, [
-                    '[data-testid="brokerage"]', '.brokerage-name', '.company-name',
-                    '[data-testid="brokerage-name"]'
-                ]),
-                'realtor_phone': PropertyParser._safe_extract(driver, [
-                    '[data-testid="phone"]', '.agent-phone', '[itemprop="telephone"]',
-                    'a[href^="tel:"]', '[data-testid="agent-phone"]'
-                ]),
-                'image_urls': PropertyParser._extract_images(driver),
-                'rent_per_month': '',
-                'listing_date': '',
-                'hoa_fees': '',
-                'parking': '',
-                'heating_cooling': '',
-                'nearby_schools': '',
-                'nearby_attractions': ''
+            from playwright.async_api import async_playwright
+            self.playwright = await async_playwright().start()
+            
+            proxy_config = self.proxy_rotator.get()
+            launch_args = {
+                "headless": True,
+                "user_agent": self.ua.get(),
             }
-
-            property_data = {k: (v if v else '') for k, v in property_data.items()}
-
-            return property_data
-
+            
+            if proxy_config:
+                launch_args["proxy"] = proxy_config
+                logger.info(f"Playwright using proxy: {proxy_config['server']}")
+            
+            self.browser = await self.playwright.chromium.launch(**launch_args)
+            self.context = await self.browser.new_context(
+                viewport={"width": 1920, "height": 1080},
+                user_agent=self.ua.get()
+            )
+            return True
         except Exception as e:
-            logger.error(f"Error extracting details from {url}: {e}")
+            logger.error(f"Failed to initialize Playwright: {e}")
+            return False
+
+    async def close_playwright(self):
+        """Close Playwright resources"""
+        try:
+            if self.context:
+                await self.context.close()
+            if self.browser:
+                await self.browser.close()
+            if self.playwright:
+                await self.playwright.stop()
+        except Exception as e:
+            logger.error(f"Error closing Playwright: {e}")
+
+    async def rotate_playwright_context(self):
+        """Rotate proxy and user agent in Playwright"""
+        try:
+            if self.context:
+                await self.context.close()
+        except:
+            pass
+        
+        proxy_config = self.proxy_rotator.get()
+        context_args = {
+            "viewport": {"width": 1920, "height": 1080},
+            "user_agent": self.ua.get(),
+        }
+        
+        if proxy_config:
+            context_args["proxy"] = proxy_config
+        
+        self.context = await self.browser.new_context(**context_args)
+
+    # -------- Request helpers with multiple backends --------
+    def _scraperapi_get(self, target_url: str, render: bool = False) -> Optional[str]:
+        """Fetch via ScraperAPI"""
+        if not self.use_scraperapi:
             return None
 
-    @staticmethod
-    def _safe_extract(driver, selectors: List[str]) -> str:
-        for selector in selectors:
-            try:
-                element = driver.find_element(By.CSS_SELECTOR, selector)
-                text = element.text.strip()
-                if text:
-                    return text
-            except:
-                continue
-        return ""
-
-    @staticmethod
-    def _extract_images(driver) -> str:
-        try:
-            images = driver.find_elements(By.CSS_SELECTOR,
-                'img[src*="property"], img[data-testid*="photo"], .property-image img, img')
-            urls = []
-            for img in images[:10]:
-                src = img.get_attribute('src')
-                if src and 'http' in src and 'logo' not in src.lower():
-                    urls.append(src)
-            return ', '.join(urls[:5]) if urls else ''
-        except:
-            return ''
-
-
-class DriverFactory:
-    """WebDriver factory with optimized settings"""
-
-    @staticmethod
-    def create_driver(headless: bool = True) -> webdriver.Chrome:
-        options = Options()
-
-        if headless:
-            options.add_argument('--headless=new')
-
-        # Anti-detection and optimization flags
-        options.add_argument('--disable-blink-features=AutomationControlled')
-        options.add_argument('--disable-dev-shm-usage')
-        options.add_argument('--no-sandbox')
-        options.add_argument('--disable-gpu')
-        options.add_argument('--disable-extensions')
-        options.add_argument('--window-size=1920,1080')
-        options.add_argument('--start-maximized')
-        options.add_argument(f'--user-agent={random.choice(USER_AGENTS)}')
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        options.add_experimental_option('useAutomationExtension', False)
-
-        # Performance preferences
-        prefs = {
-            "profile.default_content_setting_values.notifications": 2,
-            "credentials_enable_service": False,
-            "profile.password_manager_enabled": False
+        params = {
+            "api_key": self.api_key,
+            "url": target_url,
+            "country_code": "us",
+            "keep_headers": "true",
+            "device_type": "desktop",
         }
-        options.add_experimental_option("prefs", prefs)
+        if render:
+            params["render"] = "true"
+
+        headers = {
+            "User-Agent": self.ua.get(),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        }
 
         try:
-            driver = webdriver.Chrome(options=options)
-            driver.execute_cdp_cmd('Network.setUserAgentOverride', {
-                "userAgent": random.choice(USER_AGENTS)
-            })
-            driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-            driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
-            return driver
-
-        except Exception as e:
-            logger.error(f"Failed to create driver: {e}")
-            raise
-
-
-class OptimizedHomesScraper:
-    """Optimized scraper using Selenium with anti-detection"""
-
-    def __init__(self):
-        self.db = PropertyDatabase(OUTPUT_DB)
-        self.parser = PropertyParser()
-        self.driver = None
-        self.total_scraped = 0
-        self.total_inserted = 0
-        self.properties_since_save = 0
-
-    def initialize_driver(self):
-        """Initialize driver only when needed"""
-        if not self.driver:
-            self.driver = DriverFactory.create_driver(headless=USE_HEADLESS)
-            logger.info("Selenium driver initialized")
-
-    def scrape_category_selenium(self, category_url: str, state: str, prop_type: str) -> List[str]:
-        """Scrape ALL pages using Selenium"""
-        all_urls = set()
-
-        logger.info("="*80)
-        logger.info(f"CATEGORY: {state} - {prop_type}")
-        logger.info("="*80)
-
-        page_number = 1
-        consecutive_empty = 0
-
-        # Initialize driver for this category
-        self.initialize_driver()
-
-        while True:
-            if page_number == 1:
-                paged_url = category_url
+            resp = self.session.get(
+                SCRAPERAPI_BASE,
+                params=params,
+                headers=headers,
+                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+            )
+            if resp.status_code == 200 and resp.text and len(resp.text) > 200:
+                return resp.text
             else:
-                paged_url = f"{category_url}?page={page_number}"
+                logger.warning(f"ScraperAPI bad status/content for {target_url}")
+                return None
+        except requests.RequestException as e:
+            logger.error(f"ScraperAPI request error for {target_url}: {e}")
+            return None
 
-            logger.info(f"\nPage {page_number}: {paged_url}")
+    async def _playwright_get(self, url: str) -> Optional[str]:
+        """Fetch using Playwright with proxies"""
+        if not self.context:
+            return None
 
-            try:
-                self.driver.get(paged_url)
-                time.sleep(random.uniform(3, 5))
-
-                page_urls = self.parser.extract_property_urls(self.driver)
-
-                if page_urls:
-                    all_urls.update(page_urls)
-                    logger.info(f"Found {len(page_urls)} URLs on page {page_number}")
-                    consecutive_empty = 0
-                else:
-                    consecutive_empty += 1
-                    logger.warning(f"No URLs found on page {page_number}")
-
-                    if consecutive_empty >= 2:
-                        logger.info("No results for 2 consecutive pages. Ending category.")
-                        break
-
-                if MAX_PAGES_PER_CATEGORY and page_number >= MAX_PAGES_PER_CATEGORY:
-                    logger.info(f"Reached max pages limit: {MAX_PAGES_PER_CATEGORY}")
-                    break
-
-                page_number += 1
-
-                # Randomized delay between requests (10-15 seconds)
-                delay = random.uniform(DELAY_MIN, DELAY_MAX)
-                logger.info(f"Waiting {delay:.1f}s before next page...")
-                time.sleep(delay)
-
-            except Exception as e:
-                logger.error(f"Error on page {page_number}: {e}")
-                consecutive_empty += 1
-
-                if consecutive_empty >= 3:
-                    logger.info("Too many errors. Ending category.")
-                    break
-
-                page_number += 1
-                time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
-
-        unique_urls = list(all_urls)
-        logger.info(f"\nCategory complete: {len(unique_urls)} unique URLs found")
-        return unique_urls
-
-    def scrape_property_details_batch(self, urls: List[str], state: str, prop_type: str):
-        """Extract details from each property URL with single driver reuse"""
-        logger.info(f"\nEXTRACTING DETAILS: {len(urls)} properties")
-
-        # Initialize driver once for all properties in this category
-        self.initialize_driver()
-
-        for idx, url in enumerate(urls, 1):
-            logger.info(f"\n[{idx}/{len(urls)}] {url}")
-
-            try:
-                property_data = self.parser.extract_property_details(
-                    self.driver, url, state, prop_type
-                )
-
-                if property_data:
-                    inserted = self.db.insert_property(property_data)
-                    if inserted:
-                        self.total_inserted += 1
-                        self.properties_since_save += 1
-                        logger.info("✓ Saved to database")
-                    else:
-                        logger.info("- Skipped duplicate")
-
-                    self.total_scraped += 1
-
-                    if self.properties_since_save >= SAVE_INTERVAL:
-                        self.export_to_csv()
-                        self.properties_since_save = 0
-                else:
-                    logger.error("✗ Failed to extract property details")
-
-            except Exception as e:
-                logger.error(f"Error processing property: {e}")
-
-            if idx % 10 == 0:
-                logger.info(f"Progress: {idx}/{len(urls)} processed, {self.total_inserted} saved")
-
-            # Randomized delay between property requests (10-15 seconds)
-            if idx < len(urls):
-                delay = random.uniform(DELAY_MIN, DELAY_MAX)
-                logger.info(f"Waiting {delay:.1f}s before next property...")
-                time.sleep(delay)
-
-    def export_to_csv(self):
-        """Export database to CSV"""
         try:
-            query = "SELECT * FROM properties"
-            df = pd.read_sql_query(query, self.db.conn)
-            df.to_csv(OUTPUT_CSV, index=False, encoding='utf-8-sig')
-            logger.info(f"✓ Exported {len(df)} properties to {OUTPUT_CSV}")
+            page = await self.context.new_page()
+            await page.set_extra_http_headers({
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            })
+            
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)  # Wait for content
+            
+            html = await page.content()
+            await page.close()
+            
+            if html and len(html) > 1000:
+                return html
+            return None
         except Exception as e:
-            logger.error(f"Error exporting to CSV: {e}")
+            logger.warning(f"Playwright error for {url}: {e}")
+            try:
+                await page.close()
+            except:
+                pass
+            return None
 
-    def run(self):
-        """Main execution with optimized flow"""
-        logger.info("="*80)
-        logger.info("OPTIMIZED HOMES.COM SCRAPER")
-        logger.info("="*80)
-        logger.info(f"States: {len(STATES)} ({', '.join(STATES)})")
-        logger.info(f"Property Types: {len(PROPERTY_TYPES)} ({', '.join(PROPERTY_TYPES)})")
-        logger.info(f"Target Runtime: 8-12 hours")
-        logger.info(f"Request Delays: {DELAY_MIN}-{DELAY_MAX} seconds")
-        logger.info(f"User-Agent Pool: {len(USER_AGENTS)} agents")
-        logger.info("="*80)
+    def fetch_html(self, url: str) -> Optional[str]:
+        """Try ScraperAPI first, then fallback to sync Playwright"""
+        # Try ScraperAPI first if available
+        if self.use_scraperapi:
+            for attempt in range(1, TOTAL_RETRIES_PER_PHASE + 1):
+                html = self._scraperapi_get(url, render=False)
+                if html:
+                    return html
+                wait = 6 * (2 ** (attempt - 1))
+                logger.info(f"ScraperAPI retrying in {wait}s... (attempt {attempt})")
+                time.sleep(wait)
 
-        start_time = time.time()
+            # JS-render phase
+            for attempt in range(1, TOTAL_RETRIES_PER_PHASE + 1):
+                html = self._scraperapi_get(url, render=True)
+                if html:
+                    return html
+                wait = 6 * (2 ** (attempt - 1))
+                logger.info(f"ScraperAPI JS retrying in {wait}s... (attempt {attempt})")
+                time.sleep(wait)
+
+        # Fallback to sync Playwright (run in new event loop)
+        try:
+            import asyncio
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            html = loop.run_until_complete(self._playwright_get(url))
+            loop.close()
+            return html
+        except Exception as e:
+            logger.error(f"Playwright fallback failed: {e}")
+            return None
+
+    async def fetch_html_async(self, url: str) -> Optional[str]:
+        """Async version for use in async contexts"""
+        return await self._playwright_get(url)
+
+    # -------- URL collection --------
+    def collect_property_urls(self, state: str, property_type: str, max_pages: int = MAX_PAGES) -> List[str]:
+        """Collect property detail URLs from list pages."""
+        logger.info(f"Collecting URLs for {state} / {property_type}")
+        urls: List[str] = []
+        page = 1
+        consecutive_zero = 0
+
+        while page <= max_pages:
+            if page == 1:
+                list_url = f"{BASE_DOMAIN}/{state}/{property_type}/"
+            else:
+                list_url = f"{BASE_DOMAIN}/{state}/{property_type}/p{page}/"
+
+            logger.info(f"List page {page}: {list_url}")
+            html = self.fetch_html(list_url)
+            if not html:
+                logger.warning(f"No HTML for {list_url} - stop pagination")
+                break
+
+            soup = BeautifulSoup(html, "html.parser")
+            found_this_page = 0
+            
+            # Enhanced link finding
+            for a in soup.find_all("a", href=True):
+                href = a.get("href", "")
+                if not href:
+                    continue
+                abs_url = urljoin(BASE_DOMAIN, href)
+                if is_property_url(abs_url) and abs_url not in urls:
+                    urls.append(abs_url)
+                    found_this_page += 1
+
+            # Also check for property cards
+            for card in soup.find_all(attrs={"data-address": True}):
+                link = card.find("a", href=True)
+                if link:
+                    href = link.get("href", "")
+                    abs_url = urljoin(BASE_DOMAIN, href)
+                    if is_property_url(abs_url) and abs_url not in urls:
+                        urls.append(abs_url)
+                        found_this_page += 1
+
+            logger.info(f"Found {found_this_page} property URLs on page {page}")
+
+            if found_this_page == 0:
+                consecutive_zero += 1
+            else:
+                consecutive_zero = 0
+
+            if consecutive_zero >= 2:
+                logger.info("No more results; stopping pagination")
+                break
+
+            page += 1
+            jitter_sleep(*REQUEST_DELAY_RANGE)
+
+        urls = list(unique(urls))
+        logger.info(f"Total collected URLs for {state}/{property_type}: {len(urls)}")
+        return urls
+
+    # -------- Detail extraction (keep your existing method) --------
+    def parse_json_ld(self, soup: BeautifulSoup) -> Dict:
+        """Extract as much as possible from JSON-LD blocks."""
+        data = {}
+        for script in soup.find_all("script", type="application/ld+json"):
+            try:
+                payload = json.loads(script.string or "")
+            except Exception:
+                continue
+
+            nodes = payload if isinstance(payload, list) else [payload]
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+
+                # Address
+                addr = node.get("address") or {}
+                if isinstance(addr, dict):
+                    data.setdefault("address", clean_text(
+                        " ".join(
+                            filter(
+                                None,
+                                [
+                                    addr.get("streetAddress"),
+                                    addr.get("addressLocality"),
+                                    addr.get("addressRegion"),
+                                    addr.get("postalCode"),
+                                ],
+                            )
+                        )
+                    ))
+                    data.setdefault("city", clean_text(addr.get("addressLocality", "")))
+                    data.setdefault("zip_code", clean_text(addr.get("postalCode", "")))
+
+                # Price (offers)
+                offers = node.get("offers") or {}
+                if isinstance(offers, dict):
+                    price = offers.get("price") or offers.get("highPrice") or offers.get("lowPrice")
+                    if price:
+                        data.setdefault("price", clean_text(str(price)))
+
+                # Beds/baths/sqft
+                for key, dst in [
+                    ("numberOfBedrooms", "bedrooms"),
+                    ("numberOfBathroomsTotal", "bathrooms"),
+                    ("floorSize", "square_feet"),
+                ]:
+                    val = node.get(key)
+                    if isinstance(val, dict) and "value" in val:
+                        data.setdefault(dst, clean_text(str(val.get("value"))))
+                    elif val:
+                        data.setdefault(dst, clean_text(str(val)))
+
+                # Year built
+                yb = node.get("yearBuilt")
+                if yb and isinstance(yb, (int, str)):
+                    y = to_int(str(yb))
+                    if y:
+                        data.setdefault("year_built", str(y))
+        return data
+
+    def extract_details(self, url: str, property_type: str, state: str) -> Optional[Dict]:
+        """Extract property details - your existing method"""
+        html = self.fetch_html(url)
+        if not html:
+            self.failed.append((url, "fetch_failed"))
+            return None
+
+        soup = BeautifulSoup(html, "html.parser")
+        data: Dict[str, str] = {
+            "property_url": url,
+            "property_type": property_type,
+            "state": state,
+            "city": "",
+            "address": "",
+            "zip_code": "",
+            "price": "",
+            "rent_per_month": "",
+            "bedrooms": "",
+            "bathrooms": "",
+            "square_feet": "",
+            "lot_size": "",
+            "year_built": "",
+            "property_description": "",
+            "realtor_name": "",
+            "realtor_company": "",
+            "realtor_phone": "",
+            "listing_date": "",
+            "hoa_fees": "",
+            "parking": "",
+            "heating_cooling": "",
+            "nearby_schools": "",
+            "nearby_attractions": "",
+            "image_urls": "",
+        }
+
+        # Prefer JSON-LD
+        data.update({k: v for k, v in self.parse_json_ld(soup).items() if v})
+
+        # Fallback selectors
+        def first_text(selectors: List[Tuple[str, Dict]]) -> str:
+            for tag, attrs in selectors:
+                el = soup.find(tag, attrs)
+                if el and el.get_text(strip=True):
+                    return clean_text(el.get_text(" ", strip=True))
+            return ""
+
+        # Address
+        if not data["address"]:
+            data["address"] = first_text(
+                [
+                    ("h1", {"data-testid": "address"}),
+                    ("h1", {"class": re.compile("address", re.I)}),
+                    ("div", {"class": re.compile("address", re.I)}),
+                    ("span", {"itemprop": "streetAddress"}),
+                ]
+            )
+
+        # City
+        if not data["city"]:
+            data["city"] = first_text(
+                [
+                    ("span", {"itemprop": "addressLocality"}),
+                    ("div", {"class": re.compile("city", re.I)}),
+                ]
+            )
+
+        # ZIP
+        if not data["zip_code"]:
+            data["zip_code"] = first_text(
+                [
+                    ("span", {"itemprop": "postalCode"}),
+                    ("div", {"class": re.compile("zip", re.I)}),
+                ]
+            )
+
+        # Price
+        if not data["price"]:
+            data["price"] = first_text(
+                [
+                    ("span", {"data-testid": "price"}),
+                    ("div", {"class": re.compile("price", re.I)}),
+                    ("span", {"class": re.compile("price", re.I)}),
+                ]
+            )
+
+        # Beds
+        if not data["bedrooms"]:
+            data["bedrooms"] = first_text(
+                [
+                    ("span", {"data-testid": "beds"}),
+                    ("div", {"class": re.compile("beds|bedrooms", re.I)}),
+                ]
+            )
+
+        # Baths
+        if not data["bathrooms"]:
+            data["bathrooms"] = first_text(
+                [
+                    ("span", {"data-testid": "baths"}),
+                    ("div", {"class": re.compile("baths|bathrooms", re.I)}),
+                ]
+            )
+
+        # Sqft
+        if not data["square_feet"]:
+            data["square_feet"] = first_text(
+                [
+                    ("span", {"data-testid": "sqft"}),
+                    ("div", {"class": re.compile("sqft|square", re.I)}),
+                ]
+            )
+
+        # Year built
+        if not data["year_built"]:
+            y_text = first_text(
+                [
+                    ("div", {"class": re.compile("year[- ]?built", re.I)}),
+                    ("li", {"class": re.compile("year[- ]?built", re.I)}),
+                    ("span", {"data-testid": re.compile("year", re.I)}),
+                ]
+            )
+            if y_text:
+                y = to_int(y_text)
+                if y:
+                    data["year_built"] = str(y)
+
+        # Description
+        if not data["property_description"]:
+            data["property_description"] = first_text(
+                [
+                    ("div", {"class": re.compile("description", re.I)}),
+                    ("p", {"class": re.compile("description", re.I)}),
+                ]
+            )[:1000]
+
+        # Realtor info
+        if not data["realtor_name"]:
+            data["realtor_name"] = first_text(
+                [
+                    ("div", {"class": re.compile("agent|realtor", re.I)}),
+                    ("span", {"class": re.compile("agent|realtor", re.I)}),
+                ]
+            )
+        if not data["realtor_company"]:
+            data["realtor_company"] = first_text(
+                [
+                    ("div", {"class": re.compile("broker|company", re.I)}),
+                    ("span", {"class": re.compile("broker|company", re.I)}),
+                ]
+            )
+        if not data["realtor_phone"]:
+            data["realtor_phone"] = first_text(
+                [
+                    ("a", {"class": re.compile("phone|tel", re.I)}),
+                    ("span", {"class": re.compile("phone|tel", re.I)}),
+                ]
+            )
+
+        # Lot size / HOA / Parking / HVAC
+        if not data["lot_size"]:
+            data["lot_size"] = first_text(
+                [
+                    ("div", {"class": re.compile("lot[- ]?size", re.I)}),
+                    ("li", {"class": re.compile("lot[- ]?size", re.I)}),
+                ]
+            )
+        if not data["hoa_fees"]:
+            data["hoa_fees"] = first_text(
+                [
+                    ("div", {"class": re.compile("hoa", re.I)}),
+                    ("li", {"class": re.compile("hoa", re.I)}),
+                ]
+            )
+        if not data["parking"]:
+            data["parking"] = first_text(
+                [
+                    ("div", {"class": re.compile("parking", re.I)}),
+                    ("li", {"class": re.compile("parking", re.I)}),
+                ]
+            )
+        if not data["heating_cooling"]:
+            data["heating_cooling"] = first_text(
+                [
+                    ("div", {"class": re.compile("heating|cooling|hvac", re.I)}),
+                    ("li", {"class": re.compile("heating|cooling|hvac", re.I)}),
+                ]
+            )
+
+        # Listing date
+        if not data["listing_date"]:
+            data["listing_date"] = first_text(
+                [
+                    ("div", {"class": re.compile("listed|listing", re.I)}),
+                    ("span", {"class": re.compile("listed|listing", re.I)}),
+                ]
+            )
+
+        # Nearby
+        if not data["nearby_schools"]:
+            data["nearby_schools"] = first_text(
+                [
+                    ("section", {"id": re.compile("schools", re.I)}),
+                    ("div", {"class": re.compile("school", re.I)}),
+                ]
+            )[:300]
+        if not data["nearby_attractions"]:
+            data["nearby_attractions"] = first_text(
+                [
+                    ("section", {"id": re.compile("nearby|attractions|neighborhood", re.I)}),
+                    ("div", {"class": re.compile("nearby|attractions|neighborhood", re.I)}),
+                ]
+            )[:300]
+
+        # Images (up to 5)
+        imgs = []
+        for img in soup.find_all("img"):
+            src = img.get("src") or img.get("data-src")
+            if src and src.startswith("http"):
+                imgs.append(src)
+            if len(imgs) >= 5:
+                break
+        data["image_urls"] = "|".join(imgs)
+
+        # Year filter
+        if data["year_built"] and not year_in_range(data["year_built"]):
+            return None
+
+        # Sanity check
+        if not data["address"] and not data["price"]:
+            self.failed.append((url, "no_core_fields"))
+            return None
+
+        # Final cleanup
+        for k, v in list(data.items()):
+            data[k] = clean_text(v)
+
+        non_empty = sum(1 for v in data.values() if v)
+        logger.info(f"Extracted {non_empty}/24 fields for {url}")
+
+        return data
+
+    # -------- Year windows --------
+    def year_windows(self, start=YEAR_MIN, end=YEAR_MAX, window=5, step=3) -> List[Tuple[int, int]]:
+        wins = []
+        s = start
+        while s <= end:
+            e = min(end, s + window - 1)
+            wins.append((s, e))
+            s += step
+            if e == end:
+                break
+        return wins
+
+    # -------- Main workflow --------
+    async def scrape_all_async(self):
+        """Async version of main workflow"""
+        logger.info("Starting Homes.com Property Scraper (Enhanced)")
+        logger.info(f"ScraperAPI: {self.use_scraperapi}, Proxies: {len(self.proxy_rotator.proxies)}")
+
+        # Initialize Playwright for proxy scraping
+        playwright_ready = await self.init_playwright()
+        if not playwright_ready and not self.use_scraperapi:
+            logger.error("No scraping method available! Check proxies and ScraperAPI key.")
+            return
 
         try:
-            categories = []
-            for state in STATES:
+            seen_urls = set()
+            total_urls: List[Tuple[str, str, str]] = []
+
+            # Phase 1: URL collection
+            logger.info("=" * 60)
+            logger.info("PHASE 1: URL COLLECTION")
+            logger.info("=" * 60)
+
+            windows = self.year_windows()
+            logger.info(f"Year windows (logical passes): {windows}")
+
+            for state in TARGET_STATES:
                 for prop_type in PROPERTY_TYPES:
-                    category_url = f"https://www.homes.com/{state}/{prop_type}/"
-                    categories.append((category_url, state, prop_type))
+                    urls = self.collect_property_urls(state, prop_type, max_pages=MAX_PAGES)
+                    for u in urls:
+                        if u not in seen_urls:
+                            seen_urls.add(u)
+                            total_urls.append((u, prop_type, state))
+                    jitter_sleep(5, 10)
 
-            logger.info(f"\nTotal categories: {len(categories)}\n")
+            logger.info(f"Total unique URLs collected: {len(total_urls)}")
 
-            for idx, (category_url, state, prop_type) in enumerate(categories, 1):
-                logger.info(f"\n{'#'*80}")
-                logger.info(f"CATEGORY {idx}/{len(categories)}")
-                logger.info(f"{'#'*80}")
+            # Phase 2: Detail extraction
+            logger.info("=" * 60)
+            logger.info("PHASE 2: DATA EXTRACTION")
+            logger.info("=" * 60)
 
-                # Selenium scraping for category pages
-                property_urls = self.scrape_category_selenium(category_url, state, prop_type)
+            ok, fail = 0, 0
+            for idx, (url, prop_type, state) in enumerate(total_urls, 1):
+                logger.info(f"\nProcessing {idx}/{len(total_urls)}")
+                logger.info(f"Extracting details: {url}")
 
-                if property_urls:
-                    # Selenium for property detail pages (driver reused)
-                    self.scrape_property_details_batch(property_urls, state, prop_type)
+                if not is_property_url(url):
+                    self.failed.append((url, "not_property_url"))
+                    logger.warning(f"Skipped non-property URL: {url}")
+                    continue
 
-                logger.info(f"\nCategory {idx}/{len(categories)} complete")
-                logger.info(f"Running total: {self.total_inserted} properties saved")
+                data = self.extract_details(url, prop_type, state)
+                if data:
+                    if self.db.insert(data):
+                        ok += 1
+                        logger.info(f"Saved: {data.get('address', 'N/A')}")
+                    else:
+                        logger.info("Duplicate or insert ignored")
+                else:
+                    fail += 1
+                    logger.warning(f"Failed: {url}")
 
-                self.export_to_csv()
+                # Rotate Playwright context every 5 requests
+                if idx % 5 == 0 and playwright_ready:
+                    await self.rotate_playwright_context()
 
-                # Close driver between categories to free memory
-                if self.driver:
-                    self.driver.quit()
-                    self.driver = None
-                    logger.info("Driver closed for next category")
+                jitter_sleep(*REQUEST_DELAY_RANGE)
 
-                # Delay between categories
-                if idx < len(categories):
-                    delay = random.uniform(DELAY_MIN, DELAY_MAX)
-                    logger.info(f"Waiting {delay:.1f}s before next category...")
-                    time.sleep(delay)
+            logger.info("=" * 60)
+            logger.info("SCRAPING COMPLETED")
+            logger.info("=" * 60)
+            logger.info(f"Total processed: {len(total_urls)}")
+            logger.info(f"Successfully saved: {ok}")
+            logger.info(f"Failed: {fail}")
 
-            self.export_to_csv()
+            # Export to CSV
+            self.db.export_csv(CSV_EXPORT)
 
-            elapsed_time = time.time() - start_time
-            stats = self.db.get_stats()
+            # Save failed URLs
+            if self.failed:
+                try:
+                    with open(FAILED_URLS_CSV, "w", newline="", encoding="utf-8") as f:
+                        w = csv.writer(f)
+                        w.writerow(["url", "reason"])
+                        w.writerows(self.failed)
+                    logger.info(f"Wrote {len(self.failed)} failed URLs to {FAILED_URLS_CSV}")
+                except Exception as e:
+                    logger.error(f"Failed to write {FAILED_URLS_CSV}: {e}")
 
-            logger.info("\n" + "="*80)
-            logger.info("SCRAPING COMPLETE")
-            logger.info("="*80)
-            logger.info(f"Total Time: {elapsed_time/60:.1f} minutes ({elapsed_time/3600:.1f} hours)")
-            logger.info(f"Properties Processed: {self.total_scraped}")
-            logger.info(f"New Properties Saved: {self.total_inserted}")
-            logger.info(f"Duplicates Skipped: {self.total_scraped - self.total_inserted}")
-            logger.info(f"Database: {OUTPUT_DB} ({stats['total']} total)")
-            logger.info(f"CSV: {OUTPUT_CSV}")
-            logger.info("\nBreakdown by State:")
-            for state, count in stats.get('by_state', {}).items():
-                logger.info(f"  {state}: {count} properties")
-            logger.info("\nBreakdown by Type:")
-            for ptype, count in stats.get('by_type', {}).items():
-                logger.info(f"  {ptype}: {count} properties")
-            logger.info("="*80)
-
-        except KeyboardInterrupt:
-            logger.warning("\n⚠ Scraping interrupted by user")
-            self.export_to_csv()
-        except Exception as e:
-            logger.error(f"\n✗ Fatal error: {e}")
-            logger.error(traceback.format_exc())
         finally:
-            if self.driver:
-                logger.info("Closing browser...")
-                self.driver.quit()
+            await self.close_playwright()
 
-            self.db.close()
-            logger.info("Cleanup complete")
+    def scrape_all(self):
+        """Sync wrapper for async method"""
+        import asyncio
+        asyncio.run(self.scrape_all_async())
 
+    def cleanup(self):
+        self.db.close()
+        try:
+            self.session.close()
+        except Exception:
+            pass
 
 def main():
-    """Entry point"""
-    scraper = OptimizedHomesScraper()
-    scraper.run()
-
+    scraper = None
+    try:
+        scraper = HomesComScraper()
+        scraper.scrape_all()
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user")
+    except Exception as e:
+        logger.error(f"Unexpected error: {e}", exc_info=True)
+    finally:
+        if scraper:
+            scraper.cleanup()
+        logger.info("Scraper shutdown complete")
 
 if __name__ == "__main__":
     main()
